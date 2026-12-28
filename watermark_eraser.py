@@ -333,6 +333,84 @@ def _release_gpu_memory(force_sync=False):
         pass
 
 
+def _release_powerpaint():
+    """释放常驻的 PowerPaint Pipeline（切换到轻量引擎或显存紧张时调用）
+
+    返回 True 表示成功释放了一个已加载的 Pipeline。
+    推理进行中（锁被占用）时跳过，避免干扰运行中的推理。
+    """
+    global _POWERPAINT_PIPELINE, _POWERPAINT_LOAD_FAILED
+    # 非阻塞获取推理锁：推理中不释放（下次再试）
+    if not _POWERPAINT_INFER_LOCK.acquire(blocking=False):
+        return False
+    try:
+        with _POWERPAINT_LOCK:
+            pipeline = _POWERPAINT_PIPELINE
+            _POWERPAINT_PIPELINE = None
+            _POWERPAINT_LOAD_FAILED = False  # 允许之后重新加载
+    finally:
+        _POWERPAINT_INFER_LOCK.release()
+    if pipeline is None:
+        return False
+    try:
+        del pipeline
+    except Exception:
+        pass
+    _release_gpu_memory()
+    return True
+
+
+def _release_migan_session():
+    """释放常驻的 MIGAN ONNX 会话（会话可在秒级重建，释放代价低）"""
+    global _MODEL_SESSION, _MIGAN_LOAD_FAILED
+    with _MODEL_LOCK:
+        session = _MODEL_SESSION
+        _MODEL_SESSION = None
+        _MIGAN_LOAD_FAILED = False  # 允许之后重新加载
+    if session is None:
+        return False
+    try:
+        del session
+    except Exception:
+        pass
+    _release_gpu_memory()
+    return True
+
+
+_NVML_INIT_DONE = False
+
+
+def _get_gpu_stats():
+    """读取 GPU 温度（°C）与空闲显存（MB）
+
+    优先 pynvml（无子进程开销），未安装时回退 nvidia-smi。
+    失败返回 (None, None)。
+    """
+    global _NVML_INIT_DONE
+    try:
+        import pynvml
+        if not _NVML_INIT_DONE:
+            pynvml.nvmlInit()
+            _NVML_INIT_DONE = True
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        temp = int(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU))
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return temp, int(mem.free // (1024 * 1024))
+    except Exception:
+        pass
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=temperature.gpu,memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        t, m = out.stdout.strip().split(",", 1)
+        # nvidia-smi 的温度输出可能带小数（如 "51.40"），统一按 float 解析
+        return int(float(t.strip())), int(float(m.strip()))
+    except Exception:
+        return None, None
+
+
 def _detect_old_photo_damage(image):
     """自动检测老照片损伤区域，生成修复用 mask
 
@@ -502,7 +580,7 @@ def _get_migan_session():
                 "device_id": 0,
                 "gpu_mem_limit": int(2 * 1024 * 1024 * 1024),  # 2GB 上限，避免与 PowerPaint 争抢显存
                 "arena_extend_strategy": "kNextPowerOfTwo",  # 2的幂次分配，减少碎片
-                "cudnn_conv_algo_search": "EXHAUSTIVE",  # 搜索最快卷积算法
+                "cudnn_conv_algo_search": "HEURISTIC",  # 启发式选算法：EXHAUSTIVE 穷举测速会造成开局温度/负载尖峰
             }))
         if "DmlExecutionProvider" in available:
             providers.append("DmlExecutionProvider")
@@ -1446,6 +1524,21 @@ def fit_pixmap(pixmap, size):
 
 # ─────────────────── PS 级消除算法 ───────────────────
 
+def _prefer_migan_for_small_mask(image, mask):
+    """auto 模式下涂抹面积很小时优先用 MIGAN
+
+    MIGAN 是单次前向（秒级完成），PowerPaint 需要 25-30 步 SD 推理
+    （GPU 满载 15-60 秒）。小面积水印两者效果相近，
+    优先 MIGAN 可大幅降低 GPU 满载时长与发热。
+    """
+    if mask is None or not np.any(mask):
+        return False
+    h, w = image.shape[:2]
+    nonzero = int(np.count_nonzero(mask))
+    # 面积占比 ≤5% 且不超过 12 万像素 → 视为小面积涂抹
+    return nonzero <= h * w * 0.05 and nonzero <= 120_000
+
+
 def ps_eraser(image, mask, engine="auto", pp_mode="remove", pp_prompt="",
               pp_negative_prompt="", pp_fitting_degree=1.0,
               pp_v_expansion=1.0, pp_h_expansion=1.0,
@@ -1486,6 +1579,21 @@ def ps_eraser(image, mask, engine="auto", pp_mode="remove", pp_prompt="",
     # 中断检查辅助函数
     def _check_interrupted():
         return interruption_check is not None and interruption_check()
+
+    # ── auto：小面积涂抹优先 MIGAN（单次前向，GPU 负载远低于 SD 多步推理） ──
+    if engine == "auto" and _prefer_migan_for_small_mask(image, mask):
+        if _check_interrupted():
+            return image, "已中断"
+        try:
+            ai_result = _migan_inpaint(image, mask)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            ai_result = None
+        if ai_result is not None:
+            _release_gpu_memory()
+            return ai_result, "MIGAN AI（小面积快速消除）"
+        # MIGAN 不可用则继续走 PowerPaint / 传统算法流程
 
     # ── PowerPaint V1 优先 ──
     if engine in ("auto", "powerpaint"):
@@ -2511,6 +2619,9 @@ class ImageLabel(QLabel):
 # ─────────────────── 主窗口 ───────────────────
 
 class MainWindow(QMainWindow):
+    # 两次推理之间的 GPU 冷却间隔（秒）：避免连续消除时 GPU 满载叠加发热
+    INFER_COOLDOWN_SEC = 1.0
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("WatermarkEraser - 消除笔 v4.0")
@@ -2531,6 +2642,7 @@ class MainWindow(QMainWindow):
         self._stale_worker = None  # 保留旧 worker 引用，防止 GC 在线程运行期间回收
         self._progress_timer = None  # 修复进度提示定时器
         self._processing_start_time = None  # 修复开始时间
+        self._last_infer_end_ts = 0.0  # 上次推理结束时间，用于 GPU 冷却间隔
 
         self._apply_style()
         self._create_menu()
@@ -3085,9 +3197,34 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self._preload_worker.start()
 
     def _on_preload_finished(self):
-        """预加载完成，更新状态栏"""
+        """预加载完成，更新状态栏与引擎状态"""
+        self._update_engine_status()
         ai_status = self._check_ai_status()
         self.status_bar.showMessage(f"就绪 - 打开或拖入图像，左键涂抹消除，松开自动修复 | Ctrl+Z 撤销 | {ai_status}")
+        self._check_vram_pressure()
+
+    def _set_status_message(self, msg):
+        """安全设置状态栏消息（初始化期间状态栏可能尚未创建）"""
+        if hasattr(self, 'status_bar'):
+            self.status_bar.showMessage(msg)
+
+    def _check_vram_pressure(self):
+        """显存余量不足时的自动缓解：释放可秒级重建的 MIGAN 会话，并提示用户"""
+        temp, free_mb = _get_gpu_stats()
+        if free_mb is None or free_mb >= 1500:
+            return
+        # MIGAN 会话重建代价低（秒级），优先释放
+        if _MODEL_SESSION is not None and not self._processing:
+            if _release_migan_session():
+                _, free_mb = _get_gpu_stats()
+                self._update_engine_status()
+                self._set_status_message(
+                    f"显存不足（余量 {free_mb} MB），已自动释放 MIGAN 会话（使用时会自动重建）")
+        # PowerPaint 重新加载代价高（10-30 秒），不自动释放，仅提示
+        if free_mb is not None and free_mb < 1500 and _POWERPAINT_PIPELINE is not None \
+                and not self._processing:
+            self._set_status_message(
+                f"显存余量不足（{free_mb} MB）：建议切换到 MIGAN 引擎，或关闭其他占用显存的程序")
 
     def _on_brush_size_changed(self, value):
         self.brush_size_label.setText(str(value))
@@ -3096,6 +3233,19 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
 
     def _on_engine_changed(self, index):
         """引擎切换事件"""
+        engine = self.engine_combo.currentData()
+        # ── 释放不再使用的模型，降低常驻显存与 GPU 基线温度 ──
+        # 推理进行中不释放（_release_powerpaint 内部有锁保护，此处也跳过）
+        if not self._processing:
+            if engine == "migan":
+                if _release_powerpaint():
+                    self._set_status_message("已释放 PowerPaint 显存（切换回该引擎时将自动重新加载）")
+            elif engine == "traditional":
+                released_any = _release_powerpaint()
+                if _release_migan_session():
+                    released_any = True
+                if released_any:
+                    self._set_status_message("已释放 AI 模型显存（使用时会自动重新加载）")
         self._update_engine_status()
         # PowerPaint 设置面板仅在选择 PowerPaint 或 auto 时可用
         engine = self.engine_combo.currentData()
@@ -3123,19 +3273,25 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
             return
         engine = self.engine_combo.currentData()
         if engine == "powerpaint":
-            if _powerpaint_available():
-                self.engine_status_label.setText("PowerPaint V1: 模型已就绪")
-                self.engine_status_label.setStyleSheet("color: #a6e3a1; font-size: 11px;")
-            else:
+            if not _powerpaint_available():
                 self.engine_status_label.setText("PowerPaint V1: 未安装模型\n请将模型放入 models/powerpaint_v1/")
                 self.engine_status_label.setStyleSheet("color: #f38ba8; font-size: 11px;")
-        elif engine == "migan":
-            if _migan_available():
-                self.engine_status_label.setText("MIGAN: 模型已就绪")
+            elif _POWERPAINT_PIPELINE is not None:
+                self.engine_status_label.setText("PowerPaint V1: 模型已加载（常驻显存）")
                 self.engine_status_label.setStyleSheet("color: #a6e3a1; font-size: 11px;")
             else:
+                self.engine_status_label.setText("PowerPaint V1: 模型已就绪（未加载，首次使用需 10-30 秒）")
+                self.engine_status_label.setStyleSheet("color: #f9e2af; font-size: 11px;")
+        elif engine == "migan":
+            if not _migan_available():
                 self.engine_status_label.setText("MIGAN: 未安装模型")
                 self.engine_status_label.setStyleSheet("color: #f38ba8; font-size: 11px;")
+            elif _MODEL_SESSION is not None:
+                self.engine_status_label.setText("MIGAN: 模型已加载（常驻显存）")
+                self.engine_status_label.setStyleSheet("color: #a6e3a1; font-size: 11px;")
+            else:
+                self.engine_status_label.setText("MIGAN: 模型已就绪（未加载，首次使用秒级加载）")
+                self.engine_status_label.setStyleSheet("color: #f9e2af; font-size: 11px;")
         elif engine == "traditional":
             self.engine_status_label.setText("传统算法: 始终可用")
             self.engine_status_label.setStyleSheet("color: #a6adc8; font-size: 11px;")
@@ -3462,6 +3618,29 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         if not self.source_label._mask_dirty:
             return
 
+        # GPU 冷却：上次推理结束后至少间隔 INFER_COOLDOWN_SEC 再启动，
+        # 避免连续消除时 GPU 持续满载、温度叠加
+        since_last = time.time() - (self._last_infer_end_ts or 0.0)
+        if since_last < self.INFER_COOLDOWN_SEC:
+            delay_ms = int((self.INFER_COOLDOWN_SEC - since_last) * 1000)
+            self._processing = True
+            self.source_label._processing = True
+            self._update_button_states()
+            self.status_bar.showMessage("GPU 冷却中，即将开始修复...")
+            QTimer.singleShot(delay_ms, self._launch_stroke_worker)
+            return
+        self._launch_stroke_worker()
+
+    def _launch_stroke_worker(self):
+        """创建并启动消除 worker（冷却到期或无冷却时由 _on_stroke_finished 调用）"""
+        # 冷却期间状态可能已变化（用户开始新笔画 / mask 被清空），放弃本次启动
+        if self.source_label.current_image is None or self.source_label.mask is None \
+                or not self.source_label._mask_dirty or self.source_label.drawing:
+            self._processing = False
+            self.source_label._processing = False
+            self._update_button_states()
+            return
+
         # 如果旧 worker 仍在运行，丢弃其结果
         if self.eraser_worker is not None and self.eraser_worker.isRunning():
             # 断开旧 worker 信号，使其结果不会应用到当前图像
@@ -3481,7 +3660,6 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self.source_label._update_cursor_for_state()
         self._update_button_states()
         # 启动进度提示定时器，让客户知道程序没有卡死
-        import time
         self._processing_start_time = time.time()
         self._progress_timer = QTimer(self)
         self._progress_timer.timeout.connect(self._update_processing_progress)
@@ -3536,6 +3714,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         if sender is not self.eraser_worker:
             return
         self._stop_progress_timer()  # 停止进度提示定时器
+        self._last_infer_end_ts = time.time()  # 记录推理结束时间，供下次冷却间隔使用
         self._processing = False
         self.source_label._processing = False  # 恢复涂抹
         # 断开旧 worker 信号
@@ -3586,6 +3765,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self.result_image = result  # 立即更新 result_image，确保保存的是最新结果
         self._update_button_states()
         self.status_bar.showMessage(f"消除完成（{engine_name}）！继续涂抹或 Ctrl+Z 撤销")
+        self._check_vram_pressure()
 
     def _on_eraser_error(self, err_msg):
         # 忽略旧 worker 的过期错误：与 _on_eraser_finished 相同的竞态防护
@@ -3593,6 +3773,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         if sender is not self.eraser_worker:
             return
         self._stop_progress_timer()  # 停止进度提示定时器
+        self._last_infer_end_ts = time.time()  # 记录推理结束时间，供下次冷却间隔使用
         self._processing = False
         self.source_label._processing = False  # 恢复涂抹
         # 断开旧 worker 信号
@@ -3646,16 +3827,22 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
     def _update_processing_progress(self):
         """定时更新修复进度提示，让客户知道程序没有卡死"""
         if self._processing_start_time is not None:
-            import time
             elapsed = int(time.time() - self._processing_start_time)
             engine = self.engine_combo.currentData()
             engine_name = {"auto": "AI", "powerpaint": "PowerPaint", "migan": "MIGAN", "traditional": "传统算法"}.get(engine, "AI")
             if elapsed < 5:
-                self.status_bar.showMessage(f"{engine_name} 修复中... 请稍候")
+                msg = f"{engine_name} 修复中... 请稍候"
             elif elapsed < 15:
-                self.status_bar.showMessage(f"{engine_name} 修复中... 已等待 {elapsed} 秒")
+                msg = f"{engine_name} 修复中... 已等待 {elapsed} 秒"
             else:
-                self.status_bar.showMessage(f"{engine_name} 修复中... 已等待 {elapsed} 秒（AI 模型推理较慢，请耐心等待）")
+                msg = f"{engine_name} 修复中... 已等待 {elapsed} 秒（AI 模型推理较慢，请耐心等待）"
+            # 附加 GPU 温度与显存余量，便于用户了解负载状态
+            temp, free_mb = _get_gpu_stats()
+            if temp is not None:
+                msg += f" | GPU {temp}°C"
+            if free_mb is not None:
+                msg += f" | 显存余量 {free_mb} MB"
+            self.status_bar.showMessage(msg)
 
     def _update_button_states(self):
         has_image = self.source_image is not None
