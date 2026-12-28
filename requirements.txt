@@ -1,0 +1,10 @@
+PySide6>=6.5.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+onnxruntime>=1.15.0
+# PowerPaint V1 依赖（可选，不安装时自动回退到 MIGAN/传统算法）
+torch>=2.0.0
+diffusers>=0.25.0
+transformers>=4.35.0
+accelerate>=0.24.0
+Pillow>=9.0.0

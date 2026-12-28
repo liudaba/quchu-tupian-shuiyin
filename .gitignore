@@ -1,0 +1,20 @@
+# 打包产物与构建缓存（体积大、可重新生成）
+build/
+dist/
+*.7z
+
+# 模型文件（体积大，需单独下载）
+models/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行/调试产物
+test_outpaint_result.png
+
+# IDE / 系统文件
+.trae/
+Thumbs.db
+desktop.ini
