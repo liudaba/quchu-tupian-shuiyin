@@ -230,10 +230,22 @@ def _get_powerpaint_pipeline():
 
         # 内存与速度优化
         pipeline.enable_attention_slicing()
+        # A3: VAE 强制 fp16 —— from_pretrained 后个别子模块（如 post_quant_conv）
+        # 可能残留 fp32，统一转 fp16 可减显存并避免 fp16 UNet 输出与 fp32 VAE 的隐式转换
+        if device == "cuda":
+            try:
+                pipeline.vae.to(torch.float16)
+            except Exception:
+                pass
         # VAE slicing 减少显存占用（部分 diffusers 版本不支持）
         try:
             pipeline.enable_vae_slicing()
         except AttributeError:
+            pass
+        # VAE 切片解码：大图分块解码，进一步压低 VAE 解码峰值显存
+        try:
+            pipeline.vae.enable_slicing()
+        except Exception:
             pass
         # xformers 可将注意力计算加速 2-3 倍
         try:
@@ -939,6 +951,378 @@ def _pp_infer_log(msg):
         pass
 
 
+# ─────────────── C13: PowerPaint 推理各阶段拆分（纯搬移，行为不变） ───────────────
+
+def _pp_prepare_inputs(image, mask, mode, v_expansion, h_expansion, interrupted_check):
+    """Step 1-2：缩放原图 / outpaint 扩展画布 / mask 预处理 / 边缘镜像填充"""
+    from PIL import Image as PILImage
+    h, w = image.shape[:2]
+
+    img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    pil_image = PILImage.fromarray(img_rgb)
+
+    if mode == "outpaint" and (v_expansion > 1.0 or h_expansion > 1.0):
+        # outpainting: 短边=512
+        if w < h:
+            pil_image = pil_image.resize((512, int(h / w * 512)), PILImage.BILINEAR)
+        else:
+            pil_image = pil_image.resize((int(w / h * 512), 512), PILImage.BILINEAR)
+    else:
+        # 非 outpainting: 短边=640
+        if w < h:
+            pil_image = pil_image.resize((640, int(h / w * 640)), PILImage.BILINEAR)
+        else:
+            pil_image = pil_image.resize((int(w / h * 640), 640), PILImage.BILINEAR)
+
+    # 记录缩放后的尺寸，用于 padding 裁剪和最终 resize
+    resized_w, resized_h = pil_image.size  # PIL size: (width, height)
+
+    _outpaint = False
+    need_pad = False  # 边缘镜像填充标志，非 outpaint 分支可能设置
+    pad_pixels = 0
+    h_pad, w_pad = 0, 0
+    # 后处理中使用，默认使用原始 mask；非 outpaint 分支会重新赋值
+    mask_clean = mask.copy()
+
+    if interrupted_check() or _APP_CLOSING:
+        _pp_infer_log("Step2 前被中断，返回")
+        return None
+
+    if mode == "outpaint" and (v_expansion > 1.0 or h_expansion > 1.0):
+        _outpaint = True
+        o_W, o_H = pil_image.size  # PIL size: (width, height)
+        c_W = int(h_expansion * o_W)
+        c_H = int(v_expansion * o_H)
+
+        # 扩展画布：灰色填充 + 原图居中
+        expand_img = np.ones((c_H, c_W, 3), dtype=np.uint8) * 127
+        original_img = np.array(pil_image)  # RGB numpy array
+        y_off = int((c_H - o_H) / 2.0)
+        x_off = int((c_W - o_W) / 2.0)
+        expand_img[y_off:y_off + o_H, x_off:x_off + o_W, :] = original_img
+
+        # 扩展 mask：3通道 RGB，blurry_gap=10
+        blurry_gap = 10
+        expand_mask = np.ones((c_H, c_W, 3), dtype=np.uint8) * 255
+        if v_expansion == 1.0 and h_expansion != 1.0:
+            expand_mask[y_off:y_off + o_H,
+                        x_off + blurry_gap:x_off + o_W - blurry_gap, :] = 0
+        elif v_expansion != 1.0 and h_expansion != 1.0:
+            expand_mask[y_off + blurry_gap:y_off + o_H - blurry_gap,
+                        x_off + blurry_gap:x_off + o_W - blurry_gap, :] = 0
+        elif v_expansion != 1.0 and h_expansion == 1.0:
+            expand_mask[y_off + blurry_gap:y_off + o_H - blurry_gap,
+                        x_off:x_off + o_W, :] = 0
+
+        # 官方：替换 image 和 mask
+        pil_image = PILImage.fromarray(expand_img)
+        pil_mask = PILImage.fromarray(expand_mask)
+    else:
+        # 非 outpaint: 使用用户涂抹的 mask
+        # ⚠️ 关键修复：mask 必须先缩放到与 pil_image 相同的尺寸，
+        # 再做膨胀/模糊/阈值化，否则 mask 和 image 尺寸不匹配
+        mask_pil = PILImage.fromarray(mask)
+        mask_pil = mask_pil.resize((resized_w, resized_h), PILImage.NEAREST)
+        mask_resized = np.array(mask_pil.convert("L"))
+
+        # mask 预处理：膨胀 + 模糊 + 阈值化（在缩放后的尺寸上操作）
+        mask_area = np.count_nonzero(mask_resized)
+        img_area = mask_resized.shape[0] * mask_resized.shape[1]
+        mask_ratio = mask_area / img_area if img_area > 0 else 0
+        if mask_ratio < 0.05:
+            dilate_size = 5
+        elif mask_ratio > 0.20:
+            dilate_size = 2
+        else:
+            dilate_size = 3
+        # C10: 按 mask 周边边缘复杂度自适应——周边环带（膨胀10px）梯度方差大
+        # 说明纹理密集/线条复杂，水印边缘易残留，适当加大膨胀与羽化
+        try:
+            _ring_dilated = cv2.dilate(mask_resized, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (21, 21)))
+            _ring_band = cv2.subtract(_ring_dilated, mask_resized)
+            _edge_complex = False
+            if np.any(_ring_band):
+                _gray_env = cv2.cvtColor(np.array(pil_image.convert("RGB")), cv2.COLOR_RGB2GRAY)
+                _grad_env = np.abs(cv2.Laplacian(_gray_env, cv2.CV_32F))
+                _gvals = _grad_env[_ring_band > 0]
+                if _gvals.size > 0:
+                    _edge_complex = float(_gvals.var()) > 800.0
+        except Exception:
+            _edge_complex = False
+        if _edge_complex:
+            dilate_size = min(dilate_size + 1, 7)
+        _blur_k = 5 if _edge_complex else 3  # 复杂边缘羽化 +2
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size * 2 + 1, dilate_size * 2 + 1))
+        mask_dilated = cv2.dilate(mask_resized, kernel, iterations=1)
+        mask_dilated = cv2.GaussianBlur(mask_dilated, (_blur_k, _blur_k), 0)
+        mask_clean = np.where(mask_dilated > 30, np.uint8(255), np.uint8(0))
+        pil_mask = PILImage.fromarray(mask_clean)
+
+        # 边缘镜像填充（仅当 mask 触及边缘时）
+        # 注意：必须在缩放后的图像上做 padding，否则会绕过缩放导致推理尺寸过大
+        need_pad = False
+        # 自适应 padding 大小：约为短边的 5%，最少 16 像素，最多 48 像素
+        pad_pixels = max(16, min(48, int(min(resized_h, resized_w) * 0.05)))
+        if np.any(mask_clean[:pad_pixels, :]) or np.any(mask_clean[-pad_pixels:, :]) or \
+           np.any(mask_clean[:, :pad_pixels]) or np.any(mask_clean[:, -pad_pixels:]):
+            need_pad = True
+
+        if need_pad:
+            # 在缩放后的 pil_image 上做 padding，而非原始 img_rgb
+            img_resized_rgb = np.array(pil_image)  # 缩放后的 RGB numpy
+            img_rgb_padded = cv2.copyMakeBorder(img_resized_rgb, pad_pixels, pad_pixels,
+                                                 pad_pixels, pad_pixels,
+                                                 cv2.BORDER_REFLECT_101)
+            # mask 也需要先缩放到与 pil_image 相同的尺寸再 padding
+            mask_resized = np.array(pil_mask.convert("L"))  # 缩放后的灰度 mask
+            mask_padded = cv2.copyMakeBorder(mask_resized, pad_pixels, pad_pixels,
+                                              pad_pixels, pad_pixels,
+                                              cv2.BORDER_CONSTANT, value=0)
+            pil_image = PILImage.fromarray(img_rgb_padded)
+            pil_mask = PILImage.fromarray(mask_padded)
+            h_pad, w_pad = img_rgb_padded.shape[:2]
+        else:
+            # 未做 padding，h_pad/w_pad 为缩放后的图像尺寸
+            h_pad, w_pad = resized_h, resized_w
+
+    return (pil_image, pil_mask, mask_clean, resized_w, resized_h,
+            _outpaint, need_pad, pad_pixels, h_pad, w_pad)
+
+
+def _pp_build_prompts(mode, prompt, negative_prompt):
+    """Step 4: add_task —— 构造 promptA/B, negative_promptA/B（官方 add_task 逻辑）"""
+    if mode in ("remove", "outpaint"):
+        # object-removal / image-outpainting: 严格遵循官方
+        pos_prefix = "empty scene blur " + prompt.strip()
+        # 负提示词：排除对象和低质量特征，引导模型生成干净的背景
+        neg_base = "worst quality, low quality, normal quality"
+        neg_prefix = negative_prompt.strip() + ", " + neg_base if negative_prompt.strip() else neg_base
+        promptA = pos_prefix + " P_ctxt"
+        promptB = pos_prefix + " P_ctxt"
+        negative_promptA = neg_prefix + " P_obj"
+        negative_promptB = neg_prefix + " P_obj"
+
+    elif mode == "restore":
+        # 老照片修复：不能用 "empty scene blur"（会让模型倾向于生成空白/模糊区域）
+        pos_prefix = "high quality, detailed, clear " + prompt.strip()
+        neg_base = "worst quality, blurry, artifacts, scratches, spots, stains, damaged, noise"
+        neg_prefix = negative_prompt.strip() + ", " + neg_base if negative_prompt.strip() else neg_base
+        promptA = pos_prefix + " P_ctxt"
+        promptB = pos_prefix + " P_ctxt"
+        negative_promptA = neg_prefix + " P_obj"
+        negative_promptB = neg_prefix + " P_obj"
+
+    elif mode == "shape":
+        pos_prefix = prompt.strip() if prompt.strip() else "a natural object"
+        neg_prefix = negative_prompt.strip() + ", worst quality, low quality, normal quality, bad quality, blurry " if negative_prompt.strip() else "worst quality, low quality, normal quality, bad quality, blurry "
+        promptA = pos_prefix + " P_shape"
+        promptB = pos_prefix + " P_ctxt"
+        negative_promptA = neg_prefix + "P_shape"
+        negative_promptB = neg_prefix + "P_ctxt"
+
+    else:  # mode == "fill"
+        # 中文提示词自动翻译为英文
+        translated_prompt = _translate_prompt_to_english(prompt)
+        pos_prefix = translated_prompt.strip() if translated_prompt.strip() else "a natural object"
+        neg_prefix = negative_prompt.strip() + ", worst quality, low quality, normal quality, bad quality, blurry " if negative_prompt.strip() else "worst quality, low quality, normal quality, bad quality, blurry "
+        promptA = pos_prefix + " P_obj"
+        promptB = pos_prefix + " P_obj"
+        negative_promptA = neg_prefix + "P_obj"
+        negative_promptB = neg_prefix + "P_obj"
+
+    return promptA, promptB, negative_promptA, negative_promptB
+
+
+def _pp_select_params(mode, mask_ratio_8):
+    """Step 5 参数选择：返回 (pp_strength, n_steps, g_scale)
+
+    推理参数：社区优化值（官方默认 45 步，但 25 步已足够且速度提升约 44%）
+    A2: 8对齐后按最终 mask 面积占比自适应步数 —— 占比 <2% 的小涂抹降为 20 步
+    """
+    _small_area = mask_ratio_8 < 0.02
+    if mode == "outpaint":
+        pp_strength = 1.0
+        n_steps = 25  # 社区优化：从 45 降至 25，速度提升约 44%
+        g_scale = 7.5
+    elif mode == "fill":
+        pp_strength = 1.0
+        n_steps = 20 if _small_area else 25
+        g_scale = 8.0  # 官方默认7.5，提高至8.0增强对prompt的遵循度（9.0过高易产生伪影）
+    elif mode == "remove":
+        pp_strength = 1.0
+        n_steps = 20 if _small_area else 25
+        g_scale = 7.5
+    elif mode == "restore":
+        # ⚠️ 关键修复：strength 必须为 1.0（strength<1.0 时去噪步数不足，输出模糊）
+        pp_strength = 1.0
+        n_steps = 30  # 老照片修复需要更多步数恢复细节
+        g_scale = 8.0
+    elif mode == "shape":
+        pp_strength = 1.0
+        n_steps = 20 if _small_area else 25
+        g_scale = 7.5
+    else:
+        pp_strength = 1.0
+        n_steps = 20 if _small_area else 25
+        g_scale = 7.5
+    return pp_strength, n_steps, g_scale
+
+
+def _pp_finalize_result(output_rgb, image, mask, mode, _outpaint,
+                        need_pad, pad_pixels, resized_w, resized_h,
+                        w, h, v_expansion, h_expansion, one_click_restore):
+    """Step 7: 后处理 —— resize 回原尺寸 / 回贴精化 / 色差校正 / 锐化，返回 BGR 结果"""
+    # outpaint: 官方无特殊后处理，直接返回混合结果
+    # 只需将结果转回 BGR 并拉伸回原始分辨率
+    if _outpaint:
+        output_img = cv2.cvtColor(output_rgb, cv2.COLOR_RGB2BGR)
+        # 将结果拉伸回原始分辨率下的扩展尺寸
+        target_w = int(w * h_expansion)
+        target_h = int(h * v_expansion)
+        if output_img.shape[1] != target_w or output_img.shape[0] != target_h:
+            output_img = cv2.resize(output_img, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+
+        # outpaint 色差校正：扩展区域与原图边界可能存在色差
+        out_mask = np.zeros((target_h, target_w), dtype=np.uint8)
+        y_off_orig = int((target_h - h) / 2.0)
+        x_off_orig = int((target_w - w) / 2.0)
+        out_mask[:y_off_orig, :] = 255  # 上方扩展
+        out_mask[y_off_orig + h:, :] = 255  # 下方扩展
+        out_mask[:, :x_off_orig] = 255  # 左侧扩展
+        out_mask[:, x_off_orig + w:] = 255  # 右侧扩展
+
+        if np.any(out_mask) and np.count_nonzero(out_mask) < target_h * target_w * 0.8:
+            env_band_width = max(5, int(min(target_h, target_w) / 80))
+            env_outer = cv2.dilate(out_mask, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (env_band_width * 2 + 1, env_band_width * 2 + 1)))
+            env_band = cv2.subtract(env_outer, out_mask)
+
+            if np.any(env_band):
+                output_f = output_img.astype(np.float32)
+                for c in range(3):
+                    env_pixels = output_f[:, :, c][env_band > 0]
+                    ai_pixels = output_f[:, :, c][out_mask > 0]
+                    if len(env_pixels) > 10 and len(ai_pixels) > 10:
+                        env_mean = env_pixels.mean()
+                        env_std = max(env_pixels.std(), 1.0)
+                        ai_mean = ai_pixels.mean()
+                        ai_std = max(ai_pixels.std(), 1.0)
+                        mask_region = out_mask > 0
+                        channel_data = output_f[:, :, c]
+                        corrected = (channel_data[mask_region] - ai_mean) * (env_std / ai_std) + env_mean
+                        # 70% 校正 + 30% 保留原始，避免过度校正导致纹理丢失
+                        original = channel_data[mask_region].copy()
+                        channel_data[mask_region] = corrected * 0.7 + original * 0.3
+                output_img = np.clip(output_f, 0, 255).astype(np.uint8)
+
+        return output_img
+
+    # 非 outpaint: resize 回原始尺寸 + 色差校正 + 锐化
+    # 如果做了边缘镜像填充，先裁剪
+    if need_pad:
+        if output_rgb.shape[1] != w_pad or output_rgb.shape[0] != h_pad:
+            output_rgb = cv2.resize(output_rgb, (w_pad, h_pad), interpolation=cv2.INTER_LINEAR)
+        # 裁剪掉 padding，恢复到缩放后的尺寸（resized_w x resized_h）
+        output_rgb = output_rgb[pad_pixels:pad_pixels + resized_h, pad_pixels:pad_pixels + resized_w]
+    elif output_rgb.shape[1] != w or output_rgb.shape[0] != h:
+        output_rgb = cv2.resize(output_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    result_bgr = cv2.cvtColor(output_rgb, cv2.COLOR_RGB2BGR)
+
+    # resize 回原始尺寸（缩放 + padding 裁剪后，result_bgr 可能与原始尺寸不同）
+    # 使用 LANCZOS4 高质量插值，避免放大时产生锯齿和模糊
+    if result_bgr.shape[1] != w or result_bgr.shape[0] != h:
+        result_bgr = cv2.resize(result_bgr, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+    # B5: 回贴精化（仅当推理在降采样图上进行时需要）
+    if (resized_w < w - 8 or resized_h < h - 8) and np.any(mask):
+        try:
+            mask_u8 = np.where(mask > 0, np.uint8(255), np.uint8(0))
+            dist = cv2.distanceTransform(mask_u8, cv2.DIST_L2, 5)
+            feather_width = max(3.0, min(h, w) / 100.0)
+            alpha = np.clip(dist / feather_width, 0, 1)
+            # mask 区域内至少 70% AI 结果，边缘渐变混合到原图
+            alpha = np.where(mask_u8 > 0, np.maximum(alpha, 0.7), alpha)
+            alpha_3 = cv2.merge([alpha, alpha, alpha]).astype(np.float32)
+
+            src_f = result_bgr.astype(np.float32)
+            if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+                refined = cv2.ximgproc.guidedFilter(
+                    image.astype(np.float32), src_f, 8, 1e-3)
+            else:
+                refined = cv2.bilateralFilter(result_bgr, 9, 30, 7).astype(np.float32)
+
+            # 仅过渡带（0<alpha<1）使用精化结果，mask 内部/外部不受影响
+            band = (alpha > 0.02) & (alpha < 0.98)
+            if np.any(band):
+                src_f[band] = refined[band]
+            blended = src_f * alpha_3 + image.astype(np.float32) * (1 - alpha_3)
+            result_bgr = np.clip(blended, 0, 255).astype(np.uint8)
+        except Exception:
+            pass  # 精化失败时保留原有回贴结果
+
+    # 矩匹配校正色差（fill 模式跳过）
+    # ⚠️ 使用原始尺寸的 mask（函数参数 mask），因为 result_bgr 和 image 都是原始尺寸
+    if mode != "fill":
+        mask_orig = mask  # 原始尺寸的 mask
+        env_band_width = max(5, int(min(h, w) / 80))
+        env_outer = cv2.dilate(mask_orig, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (env_band_width*2+1, env_band_width*2+1)))
+        env_band = cv2.subtract(env_outer, mask_orig)
+
+        if np.any(env_band) and np.any(mask_orig):
+            result_f = result_bgr.astype(np.float32)
+            for c in range(3):
+                env_pixels = image[env_band > 0, c].astype(np.float32)
+                ai_pixels = result_f[mask_orig > 0, c]
+                if len(env_pixels) > 10 and len(ai_pixels) > 10:
+                    env_mean = env_pixels.mean()
+                    env_std = max(env_pixels.std(), 1.0)
+                    ai_mean = ai_pixels.mean()
+                    ai_std = max(ai_pixels.std(), 1.0)
+                    mask_region = mask_orig > 0
+                    channel_data = result_f[:, :, c]
+                    corrected = (channel_data[mask_region] - ai_mean) * (env_std / ai_std) + env_mean
+                    # 70% 校正 + 30% 保留原始，避免过度校正导致纹理丢失
+                    original = channel_data[mask_region].copy()
+                    channel_data[mask_region] = corrected * 0.7 + original * 0.3
+            result_bgr = np.clip(result_f, 0, 255).astype(np.uint8)
+
+    # 老照片修复额外后处理
+    if mode == "restore":
+        mask_orig = mask
+        if one_click_restore:
+            # 锐化：Unsharp Mask，增强修复区域的细节（一键修复锐化强度略低）
+            gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.9)
+            sharpened = cv2.addWeighted(result_bgr, 1.4, gaussian, -0.4, 0)
+            alpha_s = np.where(mask_orig > 0, 0.5, 0.0).astype(np.float32)
+            alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
+            result_bgr = np.clip(
+                sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
+                0, 255).astype(np.uint8)
+        else:
+            gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.8)
+            sharpened = cv2.addWeighted(result_bgr, 1.3, gaussian, -0.3, 0)
+            alpha_s = np.where(mask_orig > 0, 0.4, 0.0).astype(np.float32)
+            alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
+            result_bgr = np.clip(
+                sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
+                0, 255).astype(np.uint8)
+
+    elif mode in ("remove", "shape"):
+        # remove/shape 模式：中度锐化修复区域，增强细节
+        mask_orig = mask
+        gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.7)
+        sharpened = cv2.addWeighted(result_bgr, 1.25, gaussian, -0.25, 0)
+        alpha_s = np.where(mask_orig > 0, 0.35, 0.0).astype(np.float32)
+        alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
+        result_bgr = np.clip(
+            sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
+            0, 255).astype(np.uint8)
+
+    return result_bgr
+
+
 def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="",
                         fitting_degree=1.0, v_expansion=1.0, h_expansion=1.0,
                         one_click_restore=False, interruption_check=None):
@@ -990,136 +1374,13 @@ def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="
         # 非 outpaint 分支会重新赋值为缩放后处理过的版本
         mask_clean = mask.copy()
 
-        # ══════════════════════════════════════════════════════════════
-        # Step 1: 缩放原图（官方 app.py predict 第一步）
-        # 官方代码：
-        #   size1, size2 = input_image["image"].convert("RGB").size
-        #   # PIL size = (width, height)，所以 size1=width, size2=height
-        #   if task != "image-outpainting":
-        #       if size1 < size2:
-        #           resize((640, int(size2 / size1 * 640)))  # 短边=640
-        #       else:
-        #           resize((int(size1 / size2 * 640), 640))
-        #   else:
-        #       if size1 < size2:
-        #           resize((512, int(size2 / size1 * 512)))  # 短边=512
-        #       else:
-        #           resize((int(size1 / size2 * 512), 512))
-        # ══════════════════════════════════════════════════════════════
-        img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        pil_image = PILImage.fromarray(img_rgb)
-
-        if mode == "outpaint" and (v_expansion > 1.0 or h_expansion > 1.0):
-            # outpainting: 短边=512
-            if w < h:
-                pil_image = pil_image.resize((512, int(h / w * 512)), PILImage.BILINEAR)
-            else:
-                pil_image = pil_image.resize((int(w / h * 512), 512), PILImage.BILINEAR)
-        else:
-            # 非 outpainting: 短边=640
-            if w < h:
-                pil_image = pil_image.resize((640, int(h / w * 640)), PILImage.BILINEAR)
-            else:
-                pil_image = pil_image.resize((int(w / h * 640), 640), PILImage.BILINEAR)
-
-        # 记录缩放后的尺寸，用于 padding 裁剪和最终 resize
-        resized_w, resized_h = pil_image.size  # PIL size: (width, height)
-
-        # ══════════════════════════════════════════════════════════════
-        # Step 2: outpainting 创建扩展画布 + 扩展 mask
-        # 官方代码：
-        #   o_W, o_H = input_image["image"].convert("RGB").size  # PIL size: (W, H)
-        #   c_W = int(horizontal_expansion_ratio * o_W)
-        #   c_H = int(vertical_expansion_ratio * o_H)
-        #   expand_img = np.ones((c_H, c_W, 3), dtype=np.uint8) * 127
-        #   original_img = np.array(input_image["image"])  # RGB numpy
-        #   expand_img[y_off:y_off+o_H, x_off:x_off+o_W, :] = original_img
-        # ══════════════════════════════════════════════════════════════
-        if _interrupted() or _APP_CLOSING:
-            _pp_infer_log("Step2 前被中断，返回")
+        # C13: Step 1-2 已拆分到 _pp_prepare_inputs（缩放/outpaint 画布/mask 预处理/填充）
+        prep = _pp_prepare_inputs(image, mask, mode, v_expansion, h_expansion, _interrupted)
+        if prep is None:
+            _pp_infer_log("Step1-2 阶段被中断，返回")
             return None
-        _outpaint = False
-        need_pad = False  # 边缘镜像填充标志，非 outpaint 分支可能设置
-        if mode == "outpaint" and (v_expansion > 1.0 or h_expansion > 1.0):
-            _outpaint = True
-            o_W, o_H = pil_image.size  # PIL size: (width, height)
-            c_W = int(h_expansion * o_W)
-            c_H = int(v_expansion * o_H)
-
-            # 扩展画布：灰色填充 + 原图居中
-            expand_img = np.ones((c_H, c_W, 3), dtype=np.uint8) * 127
-            original_img = np.array(pil_image)  # RGB numpy array
-            y_off = int((c_H - o_H) / 2.0)
-            x_off = int((c_W - o_W) / 2.0)
-            expand_img[y_off:y_off + o_H, x_off:x_off + o_W, :] = original_img
-
-            # 扩展 mask：3通道 RGB，blurry_gap=10
-            blurry_gap = 10
-            expand_mask = np.ones((c_H, c_W, 3), dtype=np.uint8) * 255
-            if v_expansion == 1.0 and h_expansion != 1.0:
-                expand_mask[y_off:y_off + o_H,
-                            x_off + blurry_gap:x_off + o_W - blurry_gap, :] = 0
-            elif v_expansion != 1.0 and h_expansion != 1.0:
-                expand_mask[y_off + blurry_gap:y_off + o_H - blurry_gap,
-                            x_off + blurry_gap:x_off + o_W - blurry_gap, :] = 0
-            elif v_expansion != 1.0 and h_expansion == 1.0:
-                expand_mask[y_off + blurry_gap:y_off + o_H - blurry_gap,
-                            x_off:x_off + o_W, :] = 0
-
-            # 官方：替换 image 和 mask
-            pil_image = PILImage.fromarray(expand_img)
-            pil_mask = PILImage.fromarray(expand_mask)
-        else:
-            # 非 outpaint: 使用用户涂抹的 mask
-            # ⚠️ 关键修复：mask 必须先缩放到与 pil_image 相同的尺寸，
-            # 再做膨胀/模糊/阈值化，否则 mask 和 image 尺寸不匹配
-            mask_pil = PILImage.fromarray(mask)
-            mask_pil = mask_pil.resize((resized_w, resized_h), PILImage.NEAREST)
-            mask_resized = np.array(mask_pil.convert("L"))
-
-            # mask 预处理：膨胀 + 模糊 + 阈值化（在缩放后的尺寸上操作）
-            mask_area = np.count_nonzero(mask_resized)
-            img_area = mask_resized.shape[0] * mask_resized.shape[1]
-            mask_ratio = mask_area / img_area if img_area > 0 else 0
-            if mask_ratio < 0.05:
-                dilate_size = 5
-            elif mask_ratio > 0.20:
-                dilate_size = 2
-            else:
-                dilate_size = 3
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size * 2 + 1, dilate_size * 2 + 1))
-            mask_dilated = cv2.dilate(mask_resized, kernel, iterations=1)
-            mask_dilated = cv2.GaussianBlur(mask_dilated, (3, 3), 0)
-            mask_clean = np.where(mask_dilated > 30, np.uint8(255), np.uint8(0))
-            pil_mask = PILImage.fromarray(mask_clean)
-
-            # 边缘镜像填充（仅当 mask 触及边缘时）
-            # 注意：必须在缩放后的图像上做 padding，否则会绕过缩放导致推理尺寸过大
-            need_pad = False
-            # 自适应 padding 大小：约为短边的 5%，最少 16 像素，最多 48 像素
-            pad_pixels = max(16, min(48, int(min(resized_h, resized_w) * 0.05)))
-            if np.any(mask_clean[:pad_pixels, :]) or np.any(mask_clean[-pad_pixels:, :]) or \
-               np.any(mask_clean[:, :pad_pixels]) or np.any(mask_clean[:, -pad_pixels:]):
-                need_pad = True
-
-            if need_pad:
-                # 在缩放后的 pil_image 上做 padding，而非原始 img_rgb
-                img_resized_rgb = np.array(pil_image)  # 缩放后的 RGB numpy
-                img_rgb_padded = cv2.copyMakeBorder(img_resized_rgb, pad_pixels, pad_pixels,
-                                                     pad_pixels, pad_pixels,
-                                                     cv2.BORDER_REFLECT_101)
-                # mask 也需要先缩放到与 pil_image 相同的尺寸再 padding
-                mask_resized = np.array(pil_mask.convert("L"))  # 缩放后的灰度 mask
-                mask_padded = cv2.copyMakeBorder(mask_resized, pad_pixels, pad_pixels,
-                                                  pad_pixels, pad_pixels,
-                                                  cv2.BORDER_CONSTANT, value=0)
-                pil_image = PILImage.fromarray(img_rgb_padded)
-                pil_mask = PILImage.fromarray(mask_padded)
-                h_pad, w_pad = img_rgb_padded.shape[:2]
-            else:
-                # 未做 padding，h_pad/w_pad 为缩放后的图像尺寸
-                # 注意：pil_image 已被缩放到 (resized_w, resized_h)
-                h_pad, w_pad = resized_h, resized_w
+        (pil_image, pil_mask, mask_clean, resized_w, resized_h,
+         _outpaint, need_pad, pad_pixels, h_pad, w_pad) = prep
 
         # ══════════════════════════════════════════════════════════════
         # Step 3: 8对齐（官方 app.py predict）
@@ -1163,47 +1424,9 @@ def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="
         #       negative_promptA = neg_prefix + "P_obj"
         #       negative_promptB = neg_prefix + "P_obj"
         # ══════════════════════════════════════════════════════════════
-        if mode in ("remove", "outpaint"):
-            # object-removal / image-outpainting: 严格遵循官方
-            pos_prefix = "empty scene blur " + prompt.strip()
-            # 负提示词：排除对象和低质量特征，引导模型生成干净的背景
-            neg_base = "worst quality, low quality, normal quality"
-            neg_prefix = negative_prompt.strip() + ", " + neg_base if negative_prompt.strip() else neg_base
-            promptA = pos_prefix + " P_ctxt"
-            promptB = pos_prefix + " P_ctxt"
-            negative_promptA = neg_prefix + " P_obj"
-            negative_promptB = neg_prefix + " P_obj"
-
-        elif mode == "restore":
-            # 老照片修复：不能用 "empty scene blur"（会让模型倾向于生成空白/模糊区域）
-            # 使用 "high quality, detailed, clear" 引导模型生成清晰细节
-            # P_ctxt 让模型利用周围上下文来填充损伤区域，保持与原图一致
-            pos_prefix = "high quality, detailed, clear " + prompt.strip()
-            # 负提示词明确排除损伤特征，避免模型在修复区域重新生成划痕/霉斑
-            neg_base = "worst quality, blurry, artifacts, scratches, spots, stains, damaged, noise"
-            neg_prefix = negative_prompt.strip() + ", " + neg_base if negative_prompt.strip() else neg_base
-            promptA = pos_prefix + " P_ctxt"
-            promptB = pos_prefix + " P_ctxt"
-            negative_promptA = neg_prefix + " P_obj"
-            negative_promptB = neg_prefix + " P_obj"
-
-        elif mode == "shape":
-            pos_prefix = prompt.strip() if prompt.strip() else "a natural object"
-            neg_prefix = negative_prompt.strip() + ", worst quality, low quality, normal quality, bad quality, blurry " if negative_prompt.strip() else "worst quality, low quality, normal quality, bad quality, blurry "
-            promptA = pos_prefix + " P_shape"
-            promptB = pos_prefix + " P_ctxt"
-            negative_promptA = neg_prefix + "P_shape"
-            negative_promptB = neg_prefix + "P_ctxt"
-
-        else:  # mode == "fill"
-            # 中文提示词自动翻译为英文
-            translated_prompt = _translate_prompt_to_english(prompt)
-            pos_prefix = translated_prompt.strip() if translated_prompt.strip() else "a natural object"
-            neg_prefix = negative_prompt.strip() + ", worst quality, low quality, normal quality, bad quality, blurry " if negative_prompt.strip() else "worst quality, low quality, normal quality, bad quality, blurry "
-            promptA = pos_prefix + " P_obj"
-            promptB = pos_prefix + " P_obj"
-            negative_promptA = neg_prefix + "P_obj"
-            negative_promptB = neg_prefix + "P_obj"
+        # C13: Step 4 已拆分到 _pp_build_prompts（官方 add_task 逻辑）
+        promptA, promptB, negative_promptA, negative_promptB = _pp_build_prompts(
+            mode, prompt, negative_prompt)
 
         # ══════════════════════════════════════════════════════════════
         # Step 5: pipeline 推理
@@ -1223,40 +1446,10 @@ def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="
         # ══════════════════════════════════════════════════════════════
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-        # 推理参数：社区优化值（官方默认 45 步，但 25 步已足够且速度提升约 44%）
-        # 参考：CSDN PowerPaint-V1 性能优化文章建议 20 步可提速且肉眼难辨差异
-        # 30 步以上为高质量场景保留，日常消除/填充 25 步已平衡速度与质量
-        if mode == "outpaint":
-            pp_strength = 1.0
-            n_steps = 25  # 社区优化：从 45 降至 25，速度提升约 44%
-            g_scale = 7.5
-        elif mode == "fill":
-            pp_strength = 1.0
-            n_steps = 25
-            g_scale = 8.0  # 官方默认7.5，提高至8.0增强对prompt的遵循度（9.0过高易产生伪影）
-        elif mode == "remove":
-            pp_strength = 1.0
-            n_steps = 25
-            g_scale = 7.5
-        elif mode == "restore":
-            # ⚠️ 关键修复：strength 必须为 1.0
-            # PowerPaint inpainting pipeline 中，mask 区域的 masked_image 已经被置零，
-            # strength<1.0 时初始 latents = add_noise(VAE编码的黑色区域, noise, timestep)，
-            # 即 mask 区域从"黑色+噪声"开始去噪，但去噪步数不足（25*0.7≈17步），
-            # 导致模型无法充分去噪，输出模糊。
-            # strength=1.0 时，mask 区域从纯噪声开始，模型有完整的 25 步去噪，
-            # 配合 P_ctxt token 和周围上下文，能生成与原图一致的清晰内容。
-            pp_strength = 1.0
-            n_steps = 30  # 老照片修复需要更多步数恢复细节
-            g_scale = 8.0  # 略高于默认7.5，增强"high quality, detailed, clear"提示词的引导力
-        elif mode == "shape":
-            pp_strength = 1.0
-            n_steps = 25
-            g_scale = 7.5
-        else:
-            pp_strength = 1.0
-            n_steps = 25
-            g_scale = 7.5
+        # C13: 步数/引导强度选择已拆分到 _pp_select_params（A2: 按面积自适应步数）
+        _final_mask_l = np.array(pil_mask_8.convert("L"))
+        _mask_ratio_8 = (np.count_nonzero(_final_mask_l > 127) / _final_mask_l.size) if _final_mask_l.size else 0
+        pp_strength, n_steps, g_scale = _pp_select_params(mode, _mask_ratio_8)
 
         # 推理前中断检查：如果用户已请求关闭，不再启动推理
         if _interrupted():
@@ -1338,142 +1531,11 @@ def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="
         blended = ours_np * m_img + (1 - m_img) * img_np
         output_rgb = np.clip(blended * 255.0, 0, 255).astype(np.uint8)
 
-        # ══════════════════════════════════════════════════════════════
-        # Step 7: 后处理
-        # ══════════════════════════════════════════════════════════════
-
-        # outpaint: 官方无特殊后处理，直接返回混合结果
-        # 官方混合已确保：mask=255（扩展区域）用AI结果，mask=0（原图区域）用原图
-        # 只需将结果转回 BGR 并拉伸回原始分辨率
-        if _outpaint:
-            output_img = cv2.cvtColor(output_rgb, cv2.COLOR_RGB2BGR)
-            # 将结果拉伸回原始分辨率下的扩展尺寸
-            target_w = int(w * h_expansion)
-            target_h = int(h * v_expansion)
-            if output_img.shape[1] != target_w or output_img.shape[0] != target_h:
-                output_img = cv2.resize(output_img, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-
-            # outpaint 色差校正：扩展区域与原图边界可能存在色差
-            # 构造 outpaint 的 mask：扩展区域为修复区域
-            out_mask = np.zeros((target_h, target_w), dtype=np.uint8)
-            y_off_orig = int((target_h - h) / 2.0)
-            x_off_orig = int((target_w - w) / 2.0)
-            # 原图区域为 0（保留），其余为 255（修复）
-            out_mask[:y_off_orig, :] = 255  # 上方扩展
-            out_mask[y_off_orig + h:, :] = 255  # 下方扩展
-            out_mask[:, :x_off_orig] = 255  # 左侧扩展
-            out_mask[:, x_off_orig + w:] = 255  # 右侧扩展
-
-            if np.any(out_mask) and np.count_nonzero(out_mask) < target_h * target_w * 0.8:
-                env_band_width = max(5, int(min(target_h, target_w) / 80))
-                env_outer = cv2.dilate(out_mask, cv2.getStructuringElement(
-                    cv2.MORPH_ELLIPSE, (env_band_width * 2 + 1, env_band_width * 2 + 1)))
-                env_band = cv2.subtract(env_outer, out_mask)
-
-                if np.any(env_band):
-                    output_f = output_img.astype(np.float32)
-                    for c in range(3):
-                        env_pixels = output_f[:, :, c][env_band > 0]
-                        ai_pixels = output_f[:, :, c][out_mask > 0]
-                        if len(env_pixels) > 10 and len(ai_pixels) > 10:
-                            env_mean = env_pixels.mean()
-                            env_std = max(env_pixels.std(), 1.0)
-                            ai_mean = ai_pixels.mean()
-                            ai_std = max(ai_pixels.std(), 1.0)
-                            mask_region = out_mask > 0
-                            channel_data = output_f[:, :, c]
-                            corrected = (channel_data[mask_region] - ai_mean) * (env_std / ai_std) + env_mean
-                            # 70% 校正 + 30% 保留原始，避免过度校正导致纹理丢失
-                            original = channel_data[mask_region].copy()
-                            channel_data[mask_region] = corrected * 0.7 + original * 0.3
-                    output_img = np.clip(output_f, 0, 255).astype(np.uint8)
-
-            return output_img
-
-        # 非 outpaint: resize 回原始尺寸 + 色差校正 + 锐化
-        # 如果做了边缘镜像填充，先裁剪
-        if need_pad:
-            if output_rgb.shape[1] != w_pad or output_rgb.shape[0] != h_pad:
-                output_rgb = cv2.resize(output_rgb, (w_pad, h_pad), interpolation=cv2.INTER_LINEAR)
-            # 裁剪掉 padding，恢复到缩放后的尺寸（resized_w x resized_h）
-            output_rgb = output_rgb[pad_pixels:pad_pixels + resized_h, pad_pixels:pad_pixels + resized_w]
-        elif output_rgb.shape[1] != w or output_rgb.shape[0] != h:
-            output_rgb = cv2.resize(output_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
-
-        result_bgr = cv2.cvtColor(output_rgb, cv2.COLOR_RGB2BGR)
-
-        # resize 回原始尺寸（缩放 + padding 裁剪后，result_bgr 可能与原始尺寸不同）
-        # 使用 LANCZOS4 高质量插值，避免放大时产生锯齿和模糊
-        if result_bgr.shape[1] != w or result_bgr.shape[0] != h:
-            result_bgr = cv2.resize(result_bgr, (w, h), interpolation=cv2.INTER_LANCZOS4)
-
-        # 矩匹配校正色差（fill 模式跳过）
-        # ⚠️ 使用原始尺寸的 mask（函数参数 mask），因为 result_bgr 和 image 都是原始尺寸
-        # mask_clean 是缩放后的尺寸，不能直接用于索引原始尺寸的图像
-        if mode != "fill":
-            mask_orig = mask  # 原始尺寸的 mask
-            env_band_width = max(5, int(min(h, w) / 80))
-            env_outer = cv2.dilate(mask_orig, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (env_band_width*2+1, env_band_width*2+1)))
-            env_band = cv2.subtract(env_outer, mask_orig)
-
-            if np.any(env_band) and np.any(mask_orig):
-                result_f = result_bgr.astype(np.float32)
-                for c in range(3):
-                    env_pixels = image[env_band > 0, c].astype(np.float32)
-                    ai_pixels = result_f[mask_orig > 0, c]
-                    if len(env_pixels) > 10 and len(ai_pixels) > 10:
-                        env_mean = env_pixels.mean()
-                        env_std = max(env_pixels.std(), 1.0)
-                        ai_mean = ai_pixels.mean()
-                        ai_std = max(ai_pixels.std(), 1.0)
-                        mask_region = mask_orig > 0
-                        channel_data = result_f[:, :, c]
-                        corrected = (channel_data[mask_region] - ai_mean) * (env_std / ai_std) + env_mean
-                        # 70% 校正 + 30% 保留原始，避免过度校正导致纹理丢失
-                        original = channel_data[mask_region].copy()
-                        channel_data[mask_region] = corrected * 0.7 + original * 0.3
-                result_bgr = np.clip(result_f, 0, 255).astype(np.uint8)
-
-        # 老照片修复额外后处理
-        if mode == "restore":
-            # 使用原始尺寸的 mask（与 result_bgr 和 image 尺寸一致）
-            mask_orig = mask
-            if one_click_restore:
-                # 矩匹配校正已在上方完成（逐通道均值+标准差匹配），
-                # 此处不再重复通道均值校正，避免过度校正
-
-                # 锐化：Unsharp Mask，增强修复区域的细节
-                # 一键修复的 mask 通常覆盖大面积，锐化强度不宜过大
-                gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.9)
-                sharpened = cv2.addWeighted(result_bgr, 1.4, gaussian, -0.4, 0)
-                alpha_s = np.where(mask_orig > 0, 0.5, 0.0).astype(np.float32)
-                alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
-                result_bgr = np.clip(
-                    sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
-                    0, 255).astype(np.uint8)
-            else:
-                # 锐化：Unsharp Mask，增强修复区域的细节
-                gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.8)
-                sharpened = cv2.addWeighted(result_bgr, 1.3, gaussian, -0.3, 0)
-                alpha_s = np.where(mask_orig > 0, 0.4, 0.0).astype(np.float32)
-                alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
-                result_bgr = np.clip(
-                    sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
-                    0, 255).astype(np.uint8)
-
-        elif mode in ("remove", "shape"):
-            # remove/shape 模式：中度锐化修复区域，增强细节
-            # 水印通常在纹理丰富的区域，修复后容易偏模糊，需要适度锐化
-            mask_orig = mask
-            gaussian = cv2.GaussianBlur(result_bgr, (0, 0), 0.7)
-            sharpened = cv2.addWeighted(result_bgr, 1.25, gaussian, -0.25, 0)
-            alpha_s = np.where(mask_orig > 0, 0.35, 0.0).astype(np.float32)
-            alpha_s3 = cv2.merge([alpha_s, alpha_s, alpha_s])
-            result_bgr = np.clip(
-                sharpened.astype(np.float32) * alpha_s3 + result_bgr.astype(np.float32) * (1 - alpha_s3),
-                0, 255).astype(np.uint8)
-
-        return result_bgr
+        # C13: Step 7 后处理已拆分到 _pp_finalize_result（回贴精化/色差校正/锐化）
+        return _pp_finalize_result(
+            output_rgb, image, mask, mode,
+            _outpaint, need_pad, pad_pixels, resized_w, resized_h,
+            w, h, v_expansion, h_expansion, one_click_restore)
 
     except Exception as e:
         import traceback
@@ -2059,6 +2121,7 @@ class ImageLabel(QLabel):
     image_changed = Signal()
     stroke_finished = Signal()
     color_picked = Signal(int, int, int)  # R, G, B
+    brush_size_changed = Signal(int)  # C11: Ctrl+滚轮调节画笔大小后通知滑块同步
 
     MAX_UNDO = 30
     MAX_UNDO_MEMORY_MB = 800  # undo 栈内存上限（MB），防止大图耗尽内存
@@ -2071,6 +2134,7 @@ class ImageLabel(QLabel):
         self.setStyleSheet("QLabel { background-color: #1e1e2e; border: 2px dashed #45475a; border-radius: 8px; }")
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)  # C11: 接收空格键平移
 
         self.original_pixmap = QPixmap()
         self._scaled_pixmap = QPixmap()
@@ -2080,6 +2144,8 @@ class ImageLabel(QLabel):
         self._mask_dirty = False  # mask 是否有内容，避免每次 np.any 扫描全图
         self.current_image = None
         self.drawing = False
+        self._erasing = False  # C11: 右键橡皮擦模式
+        self._space_panning = False  # C11: 空格按住平移
         self.brush_size = 20
         self.last_point = None
         self.image_scale = 1.0
@@ -2103,6 +2169,11 @@ class ImageLabel(QLabel):
         self._scaled_pixmap = QPixmap()  # 缓存的缩放后图像（避免每帧重复缩放）
         self._scaled_cache_key = None  # 缓存键：(图像版本, 目标尺寸, 缩放质量)
         self._overlay_pixmap = None  # 缓存的 mask 叠加层（避免每帧深拷贝显示图像）
+        # B7: 增量重绘——涂抹时基底层（整幅 mask）只渲染一次，
+        # 当前笔画只渲染包围盒内的增量层，避免每次 mousemove 全量 resize+RGBA
+        self._committed_overlay = None
+        self._active_overlay = None
+        self._active_bbox = None  # 当前笔画包围盒（图像坐标 x0,y0,x1,y1）
         # 笔画结束延迟发射：双击的第二击不会触发 mousePressEvent，
         # 但第一击的 press/release 已发出。延迟 300ms 发射 stroke_finished，
         # 双击或快速连续笔画可取消/合并，避免双击重置缩放时误触发微小消除
@@ -2110,6 +2181,12 @@ class ImageLabel(QLabel):
         self._stroke_timer.setSingleShot(True)
         self._stroke_timer.setInterval(300)
         self._stroke_timer.timeout.connect(self._emit_stroke_finished)
+        # B8: 两阶段缩放——交互中（缩放/平移/涂抹）用 FastTransformation，
+        # 300ms 无操作后自动触发一次 SmoothTransformation 高质量重渲染
+        self._smooth_render_timer = QTimer(self)
+        self._smooth_render_timer.setSingleShot(True)
+        self._smooth_render_timer.setInterval(300)
+        self._smooth_render_timer.timeout.connect(self._render_smooth)
         self._update_brush_cursor()
 
     def set_image(self, cv_img):
@@ -2122,6 +2199,8 @@ class ImageLabel(QLabel):
         self.current_image = cv_img.copy()
         self.mask = np.zeros((self._img_h, self._img_w), dtype=np.uint8)
         self._mask_dirty = False
+        self._committed_overlay = None  # B7: mask 已重建，基底层失效
+        self._active_bbox = None
         self._image_rev += 1
         self._undo_stack.clear()
         self._redo_stack.clear()
@@ -2134,13 +2213,14 @@ class ImageLabel(QLabel):
     def _push_undo(self):
         if self.current_image is None:
             return
-        # 同时保存 numpy 数组和对应的 QPixmap，避免 undo/redo 时重复转换
-        self._undo_stack.append((self.current_image.copy(), self.original_pixmap.copy()))
+        # B6: 只存 numpy 快照，QPixmap 在 undo/redo 时按需重建
+        # （原来每帧额外存 h*w*4 的 QPixmap 副本，大图下 undo 栈内存翻倍以上）
+        self._undo_stack.append(self.current_image.copy())
         # 动态限制 undo 栈大小：根据图像尺寸和内存上限计算最大帧数
-        # 每帧约占: numpy(h*w*3) + QPixmap(h*w*4) ≈ 7 * h * w 字节
-        frame_bytes = self.current_image.nbytes + self.original_pixmap.size().width() * self.original_pixmap.size().height() * 4
-        max_frames = max(5, int(self.MAX_UNDO_MEMORY_MB * 1024 * 1024 / max(frame_bytes, 1)))
-        max_frames = min(max_frames, self.MAX_UNDO)
+        # 每帧约占: numpy(h*w*3) 字节；只算 numpy 后同等内存下帧数更多
+        frame_bytes = self.current_image.nbytes
+        max_frames = max(10, int(self.MAX_UNDO_MEMORY_MB * 1024 * 1024 / max(frame_bytes, 1)))
+        max_frames = min(max_frames, self.MAX_UNDO * 2)
         while len(self._undo_stack) > max_frames:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
@@ -2148,7 +2228,9 @@ class ImageLabel(QLabel):
     def undo(self):
         if len(self._undo_stack) > 1:
             self._redo_stack.append(self._undo_stack.pop())
-            self.current_image, self.original_pixmap = self._undo_stack[-1]
+            state = self._undo_stack[-1]
+            self.current_image = state
+            self.original_pixmap = cv2_to_qpixmap(state)
             # 更新图像尺寸记录（outpaint 后撤销可能恢复不同尺寸的图像）
             self._img_h, self._img_w = self.current_image.shape[:2]
             self._image_rev += 1  # 使缩放缓存失效
@@ -2159,6 +2241,8 @@ class ImageLabel(QLabel):
             else:
                 self.mask.fill(0)
             self._mask_dirty = False
+            self._committed_overlay = None  # B7: mask 已重建，基底层失效
+            self._active_bbox = None
             self._update_display()
             self.image_changed.emit()
             return True
@@ -2168,7 +2252,8 @@ class ImageLabel(QLabel):
         if self._redo_stack:
             state = self._redo_stack.pop()
             self._undo_stack.append(state)
-            self.current_image, self.original_pixmap = state
+            self.current_image = state
+            self.original_pixmap = cv2_to_qpixmap(state)
             # 更新图像尺寸记录（outpaint 后重做可能恢复不同尺寸的图像）
             self._img_h, self._img_w = self.current_image.shape[:2]
             self._image_rev += 1  # 使缩放缓存失效
@@ -2179,6 +2264,8 @@ class ImageLabel(QLabel):
             else:
                 self.mask.fill(0)
             self._mask_dirty = False
+            self._committed_overlay = None  # B7: mask 已重建，基底层失效
+            self._active_bbox = None
             self._update_display()
             self.image_changed.emit()
             return True
@@ -2216,8 +2303,9 @@ class ImageLabel(QLabel):
             target_h = int(target_h * ratio)
         target_w = max(10, target_w)
         target_h = max(10, target_h)
-        # 涂抹中用快速缩放避免卡顿，否则用高质量缩放
-        transform = Qt.FastTransformation if self.drawing else Qt.SmoothTransformation
+        # B8: 涂抹中/平移中/刚结束缩放平移时用快速缩放，静止后平滑重渲染
+        interactive = self.drawing or self._panning or self._smooth_render_timer.isActive()
+        transform = Qt.FastTransformation if interactive else Qt.SmoothTransformation
         # 缓存缩放结果：仅在图像内容/目标尺寸/缩放质量变化时才重新缩放原图。
         # 之前每帧对原图缩放两次并深拷贝 QPixmap，是大图涂抹卡顿的主因
         cache_key = (self._image_rev, target_w, target_h, transform)
@@ -2234,13 +2322,51 @@ class ImageLabel(QLabel):
         self.offset_x = (win_w - scaled.width()) // 2 + self._pan_offset.x()
         self.offset_y = (win_h - scaled.height()) // 2 + self._pan_offset.y()
 
+        # B7: 涂抹中只渲染增量层；笔画结束/其他变更才全量重渲染叠加层
+        self._active_overlay = None
         if self.mask is not None and self._mask_dirty:
-            self._overlay_pixmap = self._render_mask_overlay(scaled)
+            if self.drawing:
+                # 基底层：笔画开始后渲染一次（尺寸变化时重渲染）
+                if (self._committed_overlay is None or
+                        self._committed_overlay.width() != scaled.width() or
+                        self._committed_overlay.height() != scaled.height()):
+                    self._committed_overlay = self._render_mask_overlay(scaled)
+                # 增量层：只渲染当前笔画包围盒区域
+                self._active_overlay = self._render_active_stroke_overlay()
+                self._overlay_pixmap = self._committed_overlay
+            else:
+                self._overlay_pixmap = self._render_mask_overlay(scaled)
+                self._committed_overlay = None
         else:
             self._overlay_pixmap = None
+            self._committed_overlay = None
 
         # 使用 update() 触发 paintEvent 重绘，而非 setPixmap()
         self.update()
+
+    def _render_active_stroke_overlay(self):
+        """B7: 只渲染当前笔画包围盒区域的叠加层（显示分辨率），返回增量 pixmap"""
+        if self._active_bbox is None or self.mask is None:
+            return None
+        x0, y0, x1, y1 = self._active_bbox
+        x0 = max(0, min(x0, self._img_w))
+        x1 = max(0, min(x1, self._img_w))
+        y0 = max(0, min(y0, self._img_h))
+        y1 = max(0, min(y1, self._img_h))
+        if x1 <= x0 or y1 <= y0:
+            return None
+        sub = self.mask[y0:y1, x0:x1]
+        # 图像坐标 → 显示坐标
+        dx0 = int(x0 * self.image_scale)
+        dy0 = int(y0 * self.image_scale)
+        dw = max(1, int(x1 * self.image_scale) - dx0)
+        dh = max(1, int(y1 * self.image_scale) - dy0)
+        sub_small = cv2.resize(sub, (dw, dh), interpolation=cv2.INTER_NEAREST)
+        overlay = np.zeros((dh, dw, 4), dtype=np.uint8)
+        overlay[sub_small > 0] = [50, 205, 50, 90]  # 与全量叠加层同色
+        overlay_data = np.ascontiguousarray(overlay)
+        overlay_img = QImage(overlay_data.data, dw, dh, dw * 4, QImage.Format_RGBA8888)
+        return QPixmap.fromImage(overlay_img.copy())
 
     def _render_mask_overlay(self, scaled):
         """在显示分辨率下渲染 mask 叠加层（半透明绿色）"""
@@ -2270,6 +2396,11 @@ class ImageLabel(QLabel):
     def _do_delayed_update(self):
         self._update_pending = False
         # 防止窗口关闭后仍触发更新
+        if not self.original_pixmap.isNull():
+            self._update_display()
+
+    def _render_smooth(self):
+        """B8: 交互（缩放/平移）结束后用高质量平滑缩放重渲染一次"""
         if not self.original_pixmap.isNull():
             self._update_display()
 
@@ -2309,6 +2440,14 @@ class ImageLabel(QLabel):
             overlay = self._overlay_pixmap
             if overlay is not None and not overlay.isNull():
                 painter.drawPixmap(self.offset_x, self.offset_y, overlay)
+            # B7: 叠加当前笔画的增量层（包围盒区域，偏移到显示坐标）
+            active = self._active_overlay
+            if active is not None and not active.isNull() and self._active_bbox is not None:
+                x0, y0 = self._active_bbox[0], self._active_bbox[1]
+                painter.drawPixmap(
+                    self.offset_x + int(x0 * self.image_scale),
+                    self.offset_y + int(y0 * self.image_scale),
+                    active)
             painter.end()
 
     def _create_picker_cursor(self):
@@ -2357,19 +2496,43 @@ class ImageLabel(QLabel):
         y = max(0, min(int(y), self._img_h - 1))
         return x, y
 
-    def _paint_mask(self, pos):
+    def _paint_mask(self, pos, value=255):
         if self.mask is None or self.original_pixmap.isNull():
             return
         ix, iy = self._widget_to_image_coords(pos)
         r = max(1, int(self.brush_size / self.image_scale))
-        cv2.circle(self.mask, (ix, iy), r, 255, -1)
-        if self.last_point is not None:
-            cv2.line(self.mask, self.last_point, (ix, iy), 255, max(1, r * 2))
+        prev = self.last_point  # B7: 记录上一点，用于把连线段也纳入包围盒
+        cv2.circle(self.mask, (ix, iy), r, value, -1)
+        if prev is not None:
+            cv2.line(self.mask, prev, (ix, iy), value, max(1, r * 2))
         self.last_point = (ix, iy)
+        # B7: 扩展当前笔画包围盒（笔刷半径 + 线段范围 + 2px 余量）
+        pad = r + 2
+        bx0 = max(0, ix - pad)
+        by0 = max(0, iy - pad)
+        bx1 = min(self._img_w, ix + pad + 1)
+        by1 = min(self._img_h, iy + pad + 1)
+        if prev is not None:
+            bx0 = min(bx0, prev[0] - pad)
+            by0 = min(by0, prev[1] - pad)
+            bx1 = max(bx1, prev[0] + pad + 1)
+            by1 = max(by1, prev[1] + pad + 1)
+        if self._active_bbox is None:
+            self._active_bbox = (bx0, by0, bx1, by1)
+        else:
+            ax0, ay0, ax1, ay1 = self._active_bbox
+            self._active_bbox = (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
         self._mask_dirty = True
         self._request_display_update()
 
     def mousePressEvent(self, event):
+        # C11: 空格按住 + 左键拖拽平移
+        if event.button() == Qt.LeftButton and self._space_panning:
+            self._panning = True
+            self._pan_start = event.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
         # 中键按下：开始平移（缩放后拖拽移动图像）
         if event.button() == Qt.MiddleButton:
             self._panning = True
@@ -2409,6 +2572,8 @@ class ImageLabel(QLabel):
                 self._stroke_timer.stop()
                 self.drawing = True
                 self.last_point = None
+                self._committed_overlay = None  # B7: 新笔画，基底层待重建
+                self._active_bbox = None
                 self._paint_mask(event.position().toPoint())
         elif event.button() == Qt.RightButton:
             # 右键取消拾色器模式
@@ -2416,11 +2581,23 @@ class ImageLabel(QLabel):
                 self._picking_color = False
                 self.color_picked.emit(-1, -1, -1)  # 发送取消信号
                 self._update_cursor_for_state()
+            # C11: 右键橡皮擦——擦除已涂抹的 mask（与左键涂抹同一笔画流程）
+            elif not self._processing and self._is_pos_over_image(event.position().toPoint()):
+                self._stroke_timer.stop()
+                self._erasing = True
+                self.last_point = None
+                self._committed_overlay = None  # B7: 新笔画，基底层待重建
+                self._active_bbox = None
+                self._paint_mask(event.position().toPoint(), value=0)
 
     def _update_cursor_for_state(self):
         """根据当前状态统一设置光标，避免多处重复代码导致不一致"""
         if self._panning:
             self.setCursor(Qt.ClosedHandCursor)
+            return
+        # C11: 空格按住时显示平移光标
+        if self._space_panning:
+            self.setCursor(Qt.OpenHandCursor)
             return
         if not self._cursor_over_image or self.original_pixmap.isNull():
             self.unsetCursor()
@@ -2435,19 +2612,22 @@ class ImageLabel(QLabel):
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
 
-        # 中键拖拽平移（最高优先级）
+        # 拖拽平移（中键或空格+左键）
         if self._panning:
-            if event.buttons() & Qt.MiddleButton:
+            want_pan = (event.buttons() & Qt.MiddleButton) or \
+                       (self._space_panning and (event.buttons() & Qt.LeftButton))
+            if want_pan:
                 dx = pos.x() - self._pan_start.x()
                 dy = pos.y() - self._pan_start.y()
                 self._pan_offset.setX(self._pan_offset.x() + dx)
                 self._pan_offset.setY(self._pan_offset.y() + dy)
                 self._pan_start = pos
                 self._update_display()
+                self._smooth_render_timer.start()  # B8: 平移结束 300ms 后平滑重渲染
                 event.accept()
                 return
             else:
-                # 中键已释放但 _panning 未重置（边缘情况）
+                # 按键已释放但 _panning 未重置（边缘情况）
                 self._panning = False
 
         # 更新鼠标是否在图像上方，并始终同步光标状态
@@ -2466,11 +2646,38 @@ class ImageLabel(QLabel):
                 # 重新进入图像时不会画出一条横穿空白区的长线
                 self.last_point = None
 
+        # C11: 右键橡皮擦拖拽擦除
+        if self._erasing and (event.buttons() & Qt.RightButton):
+            if self._is_pos_over_image(pos):
+                self._paint_mask(pos, value=0)
+            else:
+                self.last_point = None
+
     def enterEvent(self, event):
         if not self.original_pixmap.isNull():
             self._cursor_over_image = True
             self._update_cursor_for_state()
         super().enterEvent(event)
+
+    def keyPressEvent(self, event):
+        # C11: 空格按住进入平移模式（配合左键拖拽移动图像）
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self._space_panning = True
+            self._update_cursor_for_state()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        # C11: 空格释放退出平移模式
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self._space_panning = False
+            if self._panning:
+                self._panning = False
+            self._update_cursor_for_state()
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
 
     def leaveEvent(self, event):
         self._cursor_over_image = False
@@ -2481,11 +2688,24 @@ class ImageLabel(QLabel):
         if event.button() == Qt.LeftButton and self.drawing:
             self.drawing = False
             self.last_point = None
+            # B7: 笔画结束，清空增量层，下一次显示更新全量重建叠加层
+            self._committed_overlay = None
+            self._active_bbox = None
             if self.mask is not None and self._mask_dirty:
                 # 延迟发射笔画结束信号：给双击留出取消窗口，
                 # 同时快速连续笔画会被合并为一次消除
                 self._stroke_timer.start()
-        elif event.button() == Qt.MiddleButton and self._panning:
+        elif event.button() == Qt.RightButton and self._erasing:
+            # C11: 橡皮擦笔画结束（与左键同一笔画结束流程）
+            self._erasing = False
+            self.last_point = None
+            self._committed_overlay = None
+            self._active_bbox = None
+            if self.mask is not None and self._mask_dirty:
+                self._stroke_timer.start()
+        elif self._panning and (event.button() == Qt.MiddleButton or
+                                (self._space_panning and event.button() == Qt.LeftButton)):
+            # C11: 中键或空格+左键平移结束
             self._panning = False
             self._update_cursor_for_state()
 
@@ -2506,6 +2726,17 @@ class ImageLabel(QLabel):
         delta = event.angleDelta().y()
         if delta == 0:
             event.ignore()
+            return
+
+        # C11: Ctrl+滚轮 调节画笔大小（每次滚动一格 ±2，范围 2~100）
+        if event.modifiers() & Qt.ControlModifier:
+            step = 2 if delta > 0 else -2
+            new_size = max(2, min(100, self.brush_size + step))
+            if new_size != self.brush_size:
+                self.brush_size = new_size
+                self._update_brush_cursor()
+                self.brush_size_changed.emit(new_size)
+            event.accept()
             return
 
         # 缩放因子：每次滚动 15°（标准鼠标一格）缩放 15%
@@ -2538,6 +2769,8 @@ class ImageLabel(QLabel):
 
         self._zoom_level = new_zoom
         self._update_display()
+        # B8: 缩放交互开始/持续，300ms 后平滑重渲染
+        self._smooth_render_timer.start()
         # 缩放后同步光标状态
         self._cursor_over_image = self._is_pos_over_image(mouse_pos)
         self._update_cursor_for_state()
@@ -2556,6 +2789,8 @@ class ImageLabel(QLabel):
             if self.mask is not None and self._mask_dirty:
                 self.mask.fill(0)
                 self._mask_dirty = False
+                self._committed_overlay = None  # B7: mask 已清空
+                self._active_bbox = None
             self._zoom_level = 1.0
             self._pan_offset = QPoint(0, 0)
             self._update_display()
@@ -2591,6 +2826,8 @@ class ImageLabel(QLabel):
             else:
                 self.mask.fill(0)
         self._mask_dirty = False
+        self._committed_overlay = None  # B7: mask 已重建，基底层失效
+        self._active_bbox = None
         # 将修复结果推入 undo 栈作为新状态
         # _push_undo 保存当前 current_image（修复后），作为 undo 的目标
         # undo 栈设计：栈顶始终是当前状态，undo 弹出当前状态后显示上一状态
@@ -2649,6 +2886,7 @@ class MainWindow(QMainWindow):
         self._create_toolbar()
         self._create_ui()
         self._create_statusbar()
+        self._load_settings()  # A4: 恢复上次的引擎/笔刷/窗口/保存设置
         self._update_button_states()
         self._preload_ai_models()  # 后台预加载 AI 模型，避免首次使用卡顿
         self._create_desktop_shortcut()  # 首次运行时创建桌面快捷方式
@@ -2666,6 +2904,50 @@ class MainWindow(QMainWindow):
             if os.path.isfile(icon_path):
                 self.setWindowIcon(QIcon(icon_path))
                 return
+
+    # ─────────────── A4: QSettings 持久化 ───────────────
+    def _get_settings(self):
+        from PySide6.QtCore import QSettings
+        return QSettings("WatermarkEraser", "WatermarkEraser")
+
+    def _load_settings(self):
+        """启动时恢复上次的引擎选择、笔刷大小、窗口几何与保存目录/格式"""
+        try:
+            s = self._get_settings()
+            geo = s.value("window/geometry")
+            if geo is not None:
+                try:
+                    self.restoreGeometry(geo)
+                except Exception:
+                    pass
+            engine = s.value("engine/selected", "")
+            if engine:
+                idx = self.engine_combo.findData(engine)
+                if idx >= 0:
+                    self.engine_combo.setCurrentIndex(idx)
+            try:
+                brush = int(s.value("brush/size", 20))
+            except (TypeError, ValueError):
+                brush = 20
+            self.brush_slider.setValue(max(2, min(100, brush)))
+            self._last_save_dir = s.value("save/last_dir", "") or ""
+            self._last_save_format = s.value("save/last_format", "PNG (*.png)") or "PNG (*.png)"
+        except Exception:
+            self._last_save_dir = ""
+            self._last_save_format = "PNG (*.png)"
+
+    def _save_settings(self):
+        """关闭窗口时持久化当前设置"""
+        try:
+            s = self._get_settings()
+            s.setValue("window/geometry", self.saveGeometry())
+            s.setValue("engine/selected", self.engine_combo.currentData())
+            s.setValue("brush/size", self.brush_slider.value())
+            s.setValue("save/last_dir", getattr(self, "_last_save_dir", ""))
+            s.setValue("save/last_format", getattr(self, "_last_save_format", "PNG (*.png)"))
+            s.sync()
+        except Exception:
+            pass
 
     def _create_desktop_shortcut(self):
         """首次运行时在桌面创建快捷方式"""
@@ -2854,7 +3136,27 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         panel_layout.setContentsMargins(4, 4, 4, 4)
         panel_layout.setSpacing(10)
 
-        # 画笔设置
+        # 画笔设置（C13: 拆分到 _create_brush_group）
+        self._create_brush_group(panel_layout)
+
+        # AI 引擎设置（C13: 拆分到 _create_engine_group）
+        self._create_engine_group(panel_layout)
+
+        # PowerPaint 设置（C13: 拆分到 _create_powerpaint_group）
+        self._create_powerpaint_group(panel_layout)
+
+        # 信息（C13: 拆分到 _create_info_group）
+        self._create_info_group(panel_layout)
+
+        # 拾色器（C13: 拆分到 _create_picker_group）
+        self._create_picker_group(panel_layout)
+
+        panel_layout.addStretch()
+        panel_scroll.setWidget(panel_widget)
+        main_layout.addWidget(panel_scroll, stretch=0)
+
+    def _create_brush_group(self, panel_layout):
+        """画笔设置分组"""
         brush_group = QGroupBox("画笔设置")
         brush_layout = QVBoxLayout(brush_group)
 
@@ -2871,9 +3173,12 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self.brush_slider.setValue(20)
         self.brush_slider.valueChanged.connect(self._on_brush_size_changed)
         brush_layout.addWidget(self.brush_slider)
+        # C11: Ctrl+滚轮调节画笔大小时，同步右侧滑块（滑块变化又会触发 _on_brush_size_changed）
+        self.source_label.brush_size_changed.connect(self.brush_slider.setValue)
         panel_layout.addWidget(brush_group)
 
-        # AI 引擎设置
+    def _create_engine_group(self, panel_layout):
+        """AI 引擎选择分组"""
         engine_group = QGroupBox("AI 引擎")
         engine_layout = QVBoxLayout(engine_group)
 
@@ -2902,7 +3207,8 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
 
         panel_layout.addWidget(engine_group)
 
-        # PowerPaint 设置
+    def _create_powerpaint_group(self, panel_layout):
+        """PowerPaint 设置分组：修复模式 / 提示词 / 拟合度 / 扩展比例"""
         self.pp_group = QGroupBox("PowerPaint 设置")
         pp_layout = QVBoxLayout(self.pp_group)
 
@@ -3106,7 +3412,8 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
 
         panel_layout.addWidget(self.pp_group)
 
-        # 信息
+    def _create_info_group(self, panel_layout):
+        """图像信息分组"""
         info_group = QGroupBox("图像信息")
         info_layout = QVBoxLayout(info_group)
         self.info_label = QLabel("未加载图像")
@@ -3115,7 +3422,8 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         info_layout.addWidget(self.info_label)
         panel_layout.addWidget(info_group)
 
-        # 拾色器
+    def _create_picker_group(self, panel_layout):
+        """拾色器分组"""
         picker_group = QGroupBox("拾色器")
         picker_layout = QVBoxLayout(picker_group)
 
@@ -3141,10 +3449,6 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         picker_layout.addLayout(color_info_layout)
 
         panel_layout.addWidget(picker_group)
-
-        panel_layout.addStretch()
-        panel_scroll.setWidget(panel_widget)
-        main_layout.addWidget(panel_scroll, stretch=0)
 
     def _create_statusbar(self):
         self.status_bar = QStatusBar()
@@ -3442,6 +3746,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
 
         import time
         self._processing_start_time = time.time()
+        self._watchdog_limit_sec = 300  # C12: 一键修复全图推理耗时更长，放宽到 300 秒
         self._progress_timer = QTimer(self)
         self._progress_timer.timeout.connect(self._update_processing_progress)
         self._progress_timer.start(2000)
@@ -3523,6 +3828,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
 
         import time
         self._processing_start_time = time.time()
+        self._watchdog_limit_sec = 120  # C12: 图像扩展 120 秒超时
         self._progress_timer = QTimer(self)
         self._progress_timer.timeout.connect(self._update_processing_progress)
         self._progress_timer.start(2000)
@@ -3661,6 +3967,7 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self._update_button_states()
         # 启动进度提示定时器，让客户知道程序没有卡死
         self._processing_start_time = time.time()
+        self._watchdog_limit_sec = 120  # C12: 常规涂抹消除 120 秒超时
         self._progress_timer = QTimer(self)
         self._progress_timer.timeout.connect(self._update_processing_progress)
         self._progress_timer.start(2000)  # 每2秒更新一次
@@ -3828,6 +4135,27 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         """定时更新修复进度提示，让客户知道程序没有卡死"""
         if self._processing_start_time is not None:
             elapsed = int(time.time() - self._processing_start_time)
+            # C12: 推理超时 watchdog——超过 120 秒强制中断推理并恢复 UI，
+            # 防止 worker 卡死（如 GPU 驱动异常、推理死锁）导致界面永久"修复中"
+            if elapsed > getattr(self, "_watchdog_limit_sec", 120) and self._processing:
+                self._stop_progress_timer()
+                self._last_infer_end_ts = time.time()  # 冷却间隔同样生效
+                if _POWERPAINT_PIPELINE is not None:
+                    _POWERPAINT_PIPELINE._interrupt = True
+                worker = self.eraser_worker
+                if worker is not None:
+                    worker.requestInterruption()
+                    # 断开信号并转入 stale 引用：超时后的迟到结果/异常不再应用
+                    self._disconnect_worker_signals()
+                    self._stale_worker = worker
+                    self.eraser_worker = None
+                self._processing = False
+                self.source_label._processing = False
+                self._restore_cursor()
+                self._update_button_states()
+                self.status_bar.showMessage(
+                    "推理超时（120 秒）已自动中断，可重试或切换其他引擎")
+                return
             engine = self.engine_combo.currentData()
             engine_name = {"auto": "AI", "powerpaint": "PowerPaint", "migan": "MIGAN", "traditional": "传统算法"}.get(engine, "AI")
             if elapsed < 5:
@@ -4012,9 +4340,21 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
             base = os.path.splitext(self._current_file_path)[0]
             default_name = base + "_no_watermark.png"
 
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "保存结果", default_name,
-            "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp);;TIFF (*.tiff);;所有文件 (*)"
+        # A4/B9: 使用上次保存目录与格式作为默认值
+        last_dir = getattr(self, "_last_save_dir", "") or ""
+        if last_dir and os.path.isdir(last_dir):
+            if default_name:
+                default_name = os.path.join(last_dir, os.path.basename(default_name))
+            else:
+                default_name = os.path.join(last_dir, "no_watermark.png")
+
+        all_filters = ["PNG (*.png)", "JPEG (*.jpg *.jpeg)", "BMP (*.bmp)", "TIFF (*.tiff)", "所有文件 (*)"]
+        fmt = getattr(self, "_last_save_format", "") or "PNG (*.png)"
+        if fmt in all_filters:
+            all_filters.remove(fmt)
+            all_filters.insert(0, fmt)
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "保存结果", default_name, ";;".join(all_filters)
         )
         if not file_path:
             return
@@ -4029,6 +4369,16 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
             params = [cv2.IMWRITE_PNG_COMPRESSION, 3]
         else:
             params = []
+
+        # A4: 记住本次保存目录与格式
+        self._last_save_dir = os.path.dirname(file_path)
+        self._last_save_format = selected_filter if selected_filter else fmt
+
+        # B9: 大图（>200 万像素）编码耗时明显，先给状态栏提示
+        big_image = img_to_save.shape[0] * img_to_save.shape[1] > 2_000_000
+        if big_image:
+            self.status_bar.showMessage("保存中...（大图 PNG 编码中）")
+            QApplication.processEvents()
 
         encode_result = cv2.imencode(ext, img_to_save, params)
         if not encode_result[0]:
@@ -4056,6 +4406,8 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
         self.source_label._scaled_pixmap = QPixmap()
         self.source_label._scaled_cache_key = None
         self.source_label._overlay_pixmap = None
+        self.source_label._committed_overlay = None  # B7: 重置全部状态
+        self.source_label._active_bbox = None
         self.source_label._image_rev += 1
         self.source_label.current_image = None
         self.source_label.mask = None
@@ -4366,6 +4718,9 @@ $sc.Description = 'WatermarkEraser - AI 水印消除工具'
     def closeEvent(self, event):
         global _APP_CLOSING
         _APP_CLOSING = True  # 通知所有推理线程立即停止
+
+        # 0. A4: 持久化设置（引擎/笔刷/窗口几何/保存目录格式）
+        self._save_settings()
 
         # 1. 停止所有定时器，防止关闭后回调已销毁的对象
         self._stop_progress_timer()

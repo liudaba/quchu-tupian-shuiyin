@@ -36,6 +36,20 @@ from diffusers.utils.torch_utils import randn_tensor
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
 
+# ─────────────────── 文本编码缓存 ───────────────────
+# remove 模式下 promptA/promptB/negativeA/B 固定，每次推理重复 4 次 CLIP 前向
+# 浪费 0.5~1.5s。按 (promptA, promptB, negativeA, negativeB, t, t_nag, cfg) 哈希
+# 缓存编码结果（CPU 张量），命中时直接搬回 GPU。
+_PROMPT_EMBEDS_CACHE = {}
+_PROMPT_EMBEDS_CACHE_MAX = 8
+
+
+def _cache_prompt_embeds(key, prompt_embeds, negative_embeds):
+    if len(_PROMPT_EMBEDS_CACHE) >= _PROMPT_EMBEDS_CACHE_MAX:
+        _PROMPT_EMBEDS_CACHE.pop(next(iter(_PROMPT_EMBEDS_CACHE)), None)
+    _PROMPT_EMBEDS_CACHE[key] = (prompt_embeds.cpu(), negative_embeds.cpu() if negative_embeds is not None else None)
+
+
 def prepare_mask_and_masked_image(image, mask, height, width, return_image: bool = False):
     """
     Prepares a pair (image, mask) to be consumed by the Stable Diffusion pipeline. This means that those inputs will be
@@ -371,6 +385,28 @@ class StableDiffusionInpaintPipeline(
         else:
             batch_size = prompt_embeds.shape[0]
 
+        # ── 文本编码缓存命中检查 ──
+        _embeds_dtype = (
+            self.text_encoder.dtype if self.text_encoder is not None
+            else (self.unet.dtype if self.unet is not None else torch.float32)
+        )
+        _cache_key = None
+        if isinstance(promptA, str) and isinstance(promptB, str) and prompt_embeds is None:
+            _cache_key = (
+                promptA,
+                promptB,
+                negative_promptA if isinstance(negative_promptA, str) else None,
+                negative_promptB if isinstance(negative_promptB, str) else None,
+                round(float(t), 4),
+                round(float(t_nag), 4) if t_nag is not None else None,
+                bool(do_classifier_free_guidance),
+            )
+            _cached = _PROMPT_EMBEDS_CACHE.get(_cache_key)
+            if _cached is not None:
+                prompt_embeds = _cached[0].to(device=device, dtype=_embeds_dtype)
+                if do_classifier_free_guidance and _cached[1] is not None:
+                    negative_prompt_embeds = _cached[1].to(device=device, dtype=_embeds_dtype)
+
         if prompt_embeds is None:
             # textual inversion: procecss multi-vector tokens if necessary
             if isinstance(self, TextualInversionLoaderMixin):
@@ -502,6 +538,14 @@ class StableDiffusionInpaintPipeline(
             negative_prompt_embeds = negative_prompt_embedsA[0] * (_t_nag) + (1 - _t_nag) * negative_prompt_embedsB[0]
 
             # negative_prompt_embeds = negative_prompt_embeds[0]
+
+        # ── 首次编码后写入缓存（存 CPU 副本，避免常驻显存） ──
+        if _cache_key is not None and prompt_embeds is not None:
+            _cache_prompt_embeds(
+                _cache_key,
+                prompt_embeds,
+                negative_prompt_embeds if do_classifier_free_guidance else None,
+            )
 
         if do_classifier_free_guidance:
             # duplicate unconditional embeddings for each generation per prompt, using mps friendly method
