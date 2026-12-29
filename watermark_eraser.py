@@ -1171,7 +1171,8 @@ def _pp_select_params(mode, mask_ratio_8):
 
 def _pp_finalize_result(output_rgb, image, mask, mode, _outpaint,
                         need_pad, pad_pixels, resized_w, resized_h,
-                        w, h, v_expansion, h_expansion, one_click_restore):
+                        w, h, v_expansion, h_expansion, one_click_restore,
+                        w_pad=0, h_pad=0):
     """Step 7: 后处理 —— resize 回原尺寸 / 回贴精化 / 色差校正 / 锐化，返回 BGR 结果"""
     # outpaint: 官方无特殊后处理，直接返回混合结果
     # 只需将结果转回 BGR 并拉伸回原始分辨率
@@ -1535,7 +1536,8 @@ def _powerpaint_inpaint(image, mask, mode="remove", prompt="", negative_prompt="
         return _pp_finalize_result(
             output_rgb, image, mask, mode,
             _outpaint, need_pad, pad_pixels, resized_w, resized_h,
-            w, h, v_expansion, h_expansion, one_click_restore)
+            w, h, v_expansion, h_expansion, one_click_restore,
+            w_pad, h_pad)
 
     except Exception as e:
         import traceback
